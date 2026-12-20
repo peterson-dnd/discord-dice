@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bwmarrin/discordgo"
 	"github.com/peterson-dnd/discord-dice/internal/dice"
+	"go.uber.org/zap/zapcore"
 )
 
 func TestParsePrefixCommand(t *testing.T) {
@@ -118,5 +120,90 @@ func TestExecuteRollSemaphoreTimeout(t *testing.T) {
 	_, err := b.executeRoll(context.Background(), "1d6")
 	if !errors.Is(err, dice.ErrCanceled) {
 		t.Errorf("expected ErrCanceled when semaphore full, got %v", err)
+	}
+}
+
+func TestResolveContextNames(t *testing.T) {
+	// DM case
+	g, ch := resolveContextNames(nil, "", "dm-1")
+	if g != "DM" || ch != "DM" {
+		t.Errorf("DM lookup = (%q, %q), want (\"DM\", \"DM\")", g, ch)
+	}
+
+	// Nil session with guild ID
+	g, ch = resolveContextNames(nil, "g1", "c1")
+	if g != "" || ch != "" {
+		t.Errorf("nil session lookup = (%q, %q), want (\"\", \"\")", g, ch)
+	}
+
+	// Cached guild and channel
+	state := discordgo.NewState()
+	if err := state.GuildAdd(&discordgo.Guild{
+		ID:   "g1",
+		Name: "Tabletop Tavern",
+		Channels: []*discordgo.Channel{
+			{ID: "c1", GuildID: "g1", Name: "dice-rolls"},
+		},
+	}); err != nil {
+		t.Fatalf("GuildAdd failed: %v", err)
+	}
+	sess := &discordgo.Session{State: state}
+
+	g, ch = resolveContextNames(sess, "g1", "c1")
+	if g != "Tabletop Tavern" || ch != "dice-rolls" {
+		t.Errorf("cached lookup = (%q, %q), want (\"Tabletop Tavern\", \"dice-rolls\")", g, ch)
+	}
+
+	// Unknown IDs
+	g, ch = resolveContextNames(sess, "missing-g", "missing-c")
+	if g != "" || ch != "" {
+		t.Errorf("missing lookup = (%q, %q), want (\"\", \"\")", g, ch)
+	}
+}
+
+func TestSafeResultLogFields(t *testing.T) {
+	fieldsToMap := func(res *dice.Result) map[string]interface{} {
+		enc := zapcore.NewMapObjectEncoder()
+		for _, f := range safeResultLogFields(res) {
+			f.AddTo(enc)
+		}
+		return enc.Fields
+	}
+
+	// Normal small roll: both total and breakdown included
+	m := fieldsToMap(&dice.Result{Total: big.NewInt(14), Breakdown: "(4+2)+8"})
+	if m["total"] != "14" || m["breakdown"] != "(4+2)+8" {
+		t.Errorf("normal roll fields = %v, want total=14 and breakdown=(4+2)+8", m)
+	}
+
+	// Long breakdown (> MaxLogFieldLen) with short total: total kept, breakdown omitted
+	longBreak := "(" + strings.Repeat("3+", 150) + "3)"
+	m = fieldsToMap(&dice.Result{Total: big.NewInt(704), Breakdown: longBreak})
+	if m["total"] != "704" {
+		t.Errorf("long breakdown total = %v, want 704", m["total"])
+	}
+	if _, exists := m["breakdown"]; exists {
+		t.Errorf("expected long breakdown (len=%d) to be omitted", len(longBreak))
+	}
+
+	// DetailOmitted streaming roll with short total: total kept, breakdown omitted
+	m = fieldsToMap(&dice.Result{Total: big.NewInt(3500124), DetailOmitted: true})
+	if m["total"] != "3,500,124" {
+		t.Errorf("streaming total = %v, want 3,500,124", m["total"])
+	}
+	if _, exists := m["breakdown"]; exists {
+		t.Errorf("expected breakdown to be omitted when DetailOmitted=true")
+	}
+
+	// Huge total (10^500 > MaxLogFieldLen): both omitted
+	huge, _ := new(big.Int).SetString("1"+strings.Repeat("0", 500), 10)
+	m = fieldsToMap(&dice.Result{Total: huge, DetailOmitted: true})
+	if len(m) != 0 {
+		t.Errorf("expected no result fields for huge total, got %v", m)
+	}
+
+	// Nil result
+	if got := safeResultLogFields(nil); got != nil {
+		t.Errorf("expected nil fields for nil result, got %v", got)
 	}
 }
