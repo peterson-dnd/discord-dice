@@ -1,33 +1,45 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-ROOT_PATH=$(realpath $0)
-echo $ROOT_PATH
-cd $ROOT_PATH
+SERVICE_NAME="discord-dice.service"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}"
 
-if [ "$?" ne "0" ]; then
-    echo -e "Failed to cd to root path. ${ROOT_PATH}"
+ROOT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_PATH" || {
+    echo "Failed to cd to root path: ${ROOT_PATH}" >&2
     exit 1
-fi
+}
 
-# Get latest git updates
-git checkout main
+# Pull latest updates
 git pull
 
-# Activate Venv
-source bin/activate
+# Build atomically to avoid ETXTBSY when the binary is currently running
+go build -o discord-dice.new ./cmd/discord-dice
+mv -f discord-dice.new discord-dice
 
-# Update Venv
-python -m pip install -r requirements.txt
-
-# Stop App
-OLD_PROCESS_ID="$(ps -ef | grep $(whoami) | grep -v 'grep' | grep 'python' | cut -d ' ' -f7-8)"
-
-if [ ! -z $OLD_PROCESS_ID ]; then
-    kill -15 $OLD_PROCESS_ID
-    sleep 10
+# Restart via systemd if installed, otherwise fall back to direct process management
+if [ -f "$UNIT_PATH" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ "$(id -u)" -eq 0 ]; then
+        systemctl restart "$SERVICE_NAME"
+        systemctl is-active "$SERVICE_NAME"
+    else
+        sudo systemctl restart "$SERVICE_NAME"
+        systemctl is-active "$SERVICE_NAME"
+    fi
+    exit 0
 fi
 
-# Run App
-python3 ./main.py 
+echo "Tip: run ./deploy/install-service.sh once to auto-start on reboot via systemd."
 
+# Gracefully stop existing instance if running
+if pkill -TERM -x discord-dice 2>/dev/null; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if ! pgrep -x discord-dice >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+fi
 
+# Run bot
+exec ./discord-dice
