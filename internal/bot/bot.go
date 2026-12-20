@@ -17,7 +17,9 @@ import (
 const (
 	// DiscordMessageLimit is Discord's standard per-message character cap.
 	DiscordMessageLimit = 2000
-	RollPrefix          = "`Roll: `"
+	// MaxLogFieldLen caps logged result fields (total, breakdown) to avoid bloating logs.
+	MaxLogFieldLen  = 256
+	RollPrefix      = "`Roll: `"
 	TotalPrefix         = "`Total:` "
 	TooLargeMsg         = "Roll: too large to output individual rolls"
 	truncatedSuffix     = "... (truncated)"
@@ -86,7 +88,8 @@ func New(cfg Config) (*Bot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create discord session: %w", err)
 	}
-	session.Identify.Intents = discordgo.IntentsGuildMessages |
+	session.Identify.Intents = discordgo.IntentsGuilds |
+		discordgo.IntentsGuildMessages |
 		discordgo.IntentsDirectMessages |
 		discordgo.IntentsMessageContent
 
@@ -210,6 +213,37 @@ func (b *Bot) handleReady(_ *discordgo.Session, r *discordgo.Ready) {
 	)
 }
 
+func resolveContextNames(s *discordgo.Session, guildID, channelID string) (guildName, channelName string) {
+	if guildID == "" {
+		return "DM", "DM"
+	}
+	if s == nil || s.State == nil {
+		return "", ""
+	}
+	if g, err := s.State.Guild(guildID); err == nil && g != nil {
+		guildName = g.Name
+	}
+	if ch, err := s.State.Channel(channelID); err == nil && ch != nil {
+		channelName = ch.Name
+	}
+	return guildName, channelName
+}
+
+func safeResultLogFields(res *dice.Result) []zap.Field {
+	if res == nil {
+		return nil
+	}
+	fields := make([]zap.Field, 0, 2)
+	totalStr := res.FormatTotal()
+	if len(totalStr) <= MaxLogFieldLen {
+		fields = append(fields, zap.String("total", totalStr))
+	}
+	if !res.DetailOmitted && res.Breakdown != "" && len(res.Breakdown) <= MaxLogFieldLen {
+		fields = append(fields, zap.String("breakdown", res.Breakdown))
+	}
+	return fields
+}
+
 func (b *Bot) handleMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
 	if m.Author == nil || m.Author.Bot {
 		return
@@ -219,6 +253,7 @@ func (b *Bot) handleMessageCreate(s *discordgo.Session, m *discordgo.MessageCrea
 		return
 	}
 
+	guildName, channelName := resolveContextNames(s, m.GuildID, m.ChannelID)
 	start := time.Now()
 	res, err := b.executeRoll(b.rootCtx, expr)
 	durationMS := float64(time.Since(start).Nanoseconds()) / 1e6
@@ -226,8 +261,11 @@ func (b *Bot) handleMessageCreate(s *discordgo.Session, m *discordgo.MessageCrea
 		b.log.Warn("roll failed",
 			zap.String("command", b.cfg.Prefix+"roll"),
 			zap.String("guild_id", m.GuildID),
+			zap.String("guild_name", guildName),
 			zap.String("channel_id", m.ChannelID),
+			zap.String("channel_name", channelName),
 			zap.String("user_id", m.Author.ID),
+			zap.String("username", m.Author.Username),
 			zap.String("expression", expr),
 			zap.Float64("duration_ms", durationMS),
 			zap.Error(err),
@@ -237,17 +275,21 @@ func (b *Bot) handleMessageCreate(s *discordgo.Session, m *discordgo.MessageCrea
 	}
 
 	msg := FormatMessage(res)
-	b.log.Info("roll evaluated",
+	fields := append([]zap.Field{
 		zap.String("command", b.cfg.Prefix+"roll"),
 		zap.String("guild_id", m.GuildID),
+		zap.String("guild_name", guildName),
 		zap.String("channel_id", m.ChannelID),
+		zap.String("channel_name", channelName),
 		zap.String("user_id", m.Author.ID),
+		zap.String("username", m.Author.Username),
 		zap.String("expression", expr),
 		zap.Int64("total_dice", res.TotalDice),
 		zap.Bool("detail_omitted", res.DetailOmitted),
 		zap.Int("response_len", len(msg)),
 		zap.Float64("duration_ms", durationMS),
-	)
+	}, safeResultLogFields(res)...)
+	b.log.Info("roll evaluated", fields...)
 	b.sendAndExpire(s, m.ChannelID, msg)
 }
 
@@ -268,13 +310,16 @@ func (b *Bot) handleInteractionCreate(s *discordgo.Session, i *discordgo.Interac
 		}
 	}
 
-	var userID string
+	var userID, username string
 	if i.Member != nil && i.Member.User != nil {
 		userID = i.Member.User.ID
+		username = i.Member.User.Username
 	} else if i.User != nil {
 		userID = i.User.ID
+		username = i.User.Username
 	}
 
+	guildName, channelName := resolveContextNames(s, i.GuildID, i.ChannelID)
 	start := time.Now()
 	res, err := b.executeRoll(b.rootCtx, expr)
 	durationMS := float64(time.Since(start).Nanoseconds()) / 1e6
@@ -282,8 +327,11 @@ func (b *Bot) handleInteractionCreate(s *discordgo.Session, i *discordgo.Interac
 		b.log.Warn("roll failed",
 			zap.String("command", "/roll"),
 			zap.String("guild_id", i.GuildID),
+			zap.String("guild_name", guildName),
 			zap.String("channel_id", i.ChannelID),
+			zap.String("channel_name", channelName),
 			zap.String("user_id", userID),
+			zap.String("username", username),
 			zap.String("expression", expr),
 			zap.Float64("duration_ms", durationMS),
 			zap.Error(err),
@@ -293,17 +341,21 @@ func (b *Bot) handleInteractionCreate(s *discordgo.Session, i *discordgo.Interac
 	}
 
 	msg := FormatMessage(res)
-	b.log.Info("roll evaluated",
+	fields := append([]zap.Field{
 		zap.String("command", "/roll"),
 		zap.String("guild_id", i.GuildID),
+		zap.String("guild_name", guildName),
 		zap.String("channel_id", i.ChannelID),
+		zap.String("channel_name", channelName),
 		zap.String("user_id", userID),
+		zap.String("username", username),
 		zap.String("expression", expr),
 		zap.Int64("total_dice", res.TotalDice),
 		zap.Bool("detail_omitted", res.DetailOmitted),
 		zap.Int("response_len", len(msg)),
 		zap.Float64("duration_ms", durationMS),
-	)
+	}, safeResultLogFields(res)...)
+	b.log.Info("roll evaluated", fields...)
 	b.respondSlash(s, i.Interaction, msg)
 }
 

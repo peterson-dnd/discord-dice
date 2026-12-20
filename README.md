@@ -60,7 +60,7 @@ You can optionally create a `.env` file in the repository root to override any c
 Logs are emitted in an OpenTelemetry-aligned structured JSON (NDJSON) format using `zap` with automatic log rotation via `lumberjack` (no XML anywhere):
 
 ```json
-{"severity_text":"INFO","timestamp":"2026-12-20T22:06:19.123456Z","code.filepath":"bot/bot.go:235","body":"roll evaluated","service.name":"discord-dice","command":"!roll","guild_id":"123","channel_id":"456","user_id":"789","expression":"4d6 + 2","total_dice":4,"detail_omitted":false,"response_len":29,"duration_ms":0.04}
+{"severity_text":"INFO","timestamp":"2026-12-20T22:06:19.123456Z","code.filepath":"bot/bot.go:270","body":"roll evaluated","service.name":"discord-dice","command":"!roll","guild_id":"123","guild_name":"Tabletop Tavern","channel_id":"456","channel_name":"dice-rolls","user_id":"789","username":"frodo","expression":"4d6 + 2","total_dice":4,"detail_omitted":false,"response_len":29,"duration_ms":0.04,"total":"18","breakdown":"(3+6+2+5)+2"}
 ```
 
 ## Configuration
