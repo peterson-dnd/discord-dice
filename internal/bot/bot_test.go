@@ -35,21 +35,32 @@ func TestParsePrefixCommand(t *testing.T) {
 	}
 }
 
-func TestFormatMessagesStrictDiscordLimit(t *testing.T) {
-	// Normal roll
+func TestFormatMessageStrictDiscordLimit(t *testing.T) {
+	// Normal roll combines both lines in one message
 	normal := &dice.Result{
 		Total:     big.NewInt(14),
 		Breakdown: "(4+2)+8",
 	}
-	rollMsg, totalMsg := FormatMessages(normal)
-	if rollMsg != "`Roll: `(4+2)+8" {
-		t.Errorf("unexpected rollMsg: %q", rollMsg)
-	}
-	if totalMsg != "`Total:` 14" {
-		t.Errorf("unexpected totalMsg: %q", totalMsg)
+	got := FormatMessage(normal)
+	want := "`Roll: `(4+2)+8\n`Total:` 14"
+	if got != want {
+		t.Errorf("FormatMessage(normal) = %q, want %q", got, want)
 	}
 
-	// Regression check: Python crash windows (996d6 and 781d20) must never exceed 2000 chars
+	// Boundary test: rollLine alone fits (1992 chars), but adding "\n" + "`Total:` 12345" exceeds 2000
+	borderline := &dice.Result{
+		Total:     big.NewInt(12345),
+		Breakdown: strings.Repeat("1", 1992-len(RollPrefix)),
+	}
+	gotBorder := FormatMessage(borderline)
+	if len(gotBorder) > DiscordMessageLimit {
+		t.Errorf("borderline message exceeded 2000 chars: len=%d", len(gotBorder))
+	}
+	if !strings.HasPrefix(gotBorder, TooLargeMsg+"\n") {
+		t.Errorf("expected fallback to TooLargeMsg on borderline roll, got prefix %q", gotBorder[:50])
+	}
+
+	// Regression check: Python crash windows (996d6, 781d20, 1500d6) stay strictly <= 2000 chars
 	for _, expr := range []string{"996d6", "781d20", "1500d6"} {
 		res, err := dice.Evaluate(context.Background(), expr, dice.Options{
 			Limits: dice.Limits{MaxDice: 2000, MaxTerms: 100, MaxSidesDigits: 100, MaxDetailDice: 2000},
@@ -57,12 +68,12 @@ func TestFormatMessagesStrictDiscordLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s failed: %v", expr, err)
 		}
-		rMsg, tMsg := FormatMessages(res)
-		if len(rMsg) > DiscordMessageLimit {
-			t.Errorf("%s rollMsg exceeded 2000 chars: len=%d", expr, len(rMsg))
+		msg := FormatMessage(res)
+		if len(msg) > DiscordMessageLimit {
+			t.Errorf("%s message exceeded 2000 chars: len=%d", expr, len(msg))
 		}
-		if len(tMsg) > DiscordMessageLimit {
-			t.Errorf("%s totalMsg exceeded 2000 chars: len=%d", expr, len(tMsg))
+		if !strings.Contains(msg, "\n"+TotalPrefix) {
+			t.Errorf("%s message missing total line: %q", expr, msg)
 		}
 	}
 
@@ -71,19 +82,23 @@ func TestFormatMessagesStrictDiscordLimit(t *testing.T) {
 		Total:         big.NewInt(3500124),
 		DetailOmitted: true,
 	}
-	rMsg, tMsg := FormatMessages(streamed)
-	if rMsg != TooLargeMsg {
-		t.Errorf("expected TooLargeMsg, got %q", rMsg)
-	}
-	if tMsg != "`Total:` 3,500,124" {
-		t.Errorf("expected formatted total, got %q", tMsg)
+	gotStreamed := FormatMessage(streamed)
+	wantStreamed := TooLargeMsg + "\n`Total:` 3,500,124"
+	if gotStreamed != wantStreamed {
+		t.Errorf("FormatMessage(streamed) = %q, want %q", gotStreamed, wantStreamed)
 	}
 
-	// Huge 2500-digit total truncates safely under 2000 chars
+	// Huge 2500-digit total truncates safely under 2000 chars including TooLargeMsg line
 	hugeTotal, _ := new(big.Int).SetString("1"+strings.Repeat("0", 2500), 10)
-	_, tMsg = FormatMessages(&dice.Result{Total: hugeTotal, DetailOmitted: true})
-	if len(tMsg) > DiscordMessageLimit {
-		t.Errorf("huge totalMsg exceeded 2000 chars: len=%d", len(tMsg))
+	gotHuge := FormatMessage(&dice.Result{Total: hugeTotal, DetailOmitted: true})
+	if len(gotHuge) > DiscordMessageLimit {
+		t.Errorf("huge message exceeded 2000 chars: len=%d", len(gotHuge))
+	}
+	if !strings.HasPrefix(gotHuge, TooLargeMsg+"\n"+TotalPrefix) {
+		t.Errorf("unexpected huge message prefix: %q", gotHuge[:60])
+	}
+	if !strings.HasSuffix(gotHuge, truncatedSuffix) {
+		t.Errorf("expected truncation suffix on huge total")
 	}
 }
 

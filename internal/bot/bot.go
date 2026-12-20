@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"runtime"
 	"strings"
 	"sync"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/peterson-dnd/discord-dice/internal/dice"
+	"go.uber.org/zap"
 )
 
 const (
@@ -32,6 +32,7 @@ type Config struct {
 	RollTimeout   time.Duration
 	MaxConcurrent int
 	Limits        dice.Limits
+	Logger        *zap.Logger
 }
 
 // DefaultConfig returns sensible defaults matching the original Python bot.
@@ -53,6 +54,7 @@ func DefaultConfig(token string) Config {
 // Bot wraps a discordgo session with bounded concurrent dice evaluation.
 type Bot struct {
 	cfg             Config
+	log             *zap.Logger
 	session         *discordgo.Session
 	sem             chan struct{}
 	rootCtx         context.Context
@@ -75,6 +77,11 @@ func New(cfg Config) (*Bot, error) {
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = 4
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
 	session, err := discordgo.New("Bot " + strings.TrimSpace(cfg.Token))
 	if err != nil {
 		return nil, fmt.Errorf("create discord session: %w", err)
@@ -86,6 +93,7 @@ func New(cfg Config) (*Bot, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Bot{
 		cfg:     cfg,
+		log:     logger,
 		session: session,
 		sem:     make(chan struct{}, cfg.MaxConcurrent),
 		rootCtx: ctx,
@@ -116,10 +124,16 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 	created, err := b.session.ApplicationCommandCreate(b.session.State.User.ID, b.cfg.GuildID, cmd)
 	if err != nil {
-		log.Printf("warning: failed to register /roll slash command: %v", err)
+		b.log.Warn("failed to register /roll slash command",
+			zap.String("guild_id", b.cfg.GuildID),
+			zap.Error(err),
+		)
 	} else {
 		b.registeredCmdID = created.ID
-		log.Printf("registered /roll slash command (id=%s guild=%q)", created.ID, b.cfg.GuildID)
+		b.log.Info("registered /roll slash command",
+			zap.String("command_id", created.ID),
+			zap.String("guild_id", b.cfg.GuildID),
+		)
 	}
 
 	<-ctx.Done()
@@ -153,27 +167,25 @@ func ParsePrefixCommand(content, prefix string) (string, bool) {
 	return strings.TrimSpace(after), true
 }
 
-// FormatMessages formats the Roll breakdown and Total as two separate Discord messages,
-// strictly enforcing Discord's 2,000-character message limit.
-//
-// TODO: Consider combining Roll and Total into a single Discord message later to halve
-// API calls and reduce rate-limit pressure.
-func FormatMessages(res *dice.Result) (rollMsg string, totalMsg string) {
-	if !res.DetailOmitted && len(RollPrefix)+len(res.Breakdown) <= DiscordMessageLimit {
-		rollMsg = RollPrefix + res.Breakdown
-	} else {
-		rollMsg = TooLargeMsg
-	}
-
-	totalMsg = TotalPrefix + res.FormatTotal()
-	if len(totalMsg) > DiscordMessageLimit {
-		keep := DiscordMessageLimit - len(truncatedSuffix)
+// FormatMessage formats both the Roll breakdown and Total into a single two-line
+// Discord message while strictly enforcing Discord's 2,000-character limit.
+func FormatMessage(res *dice.Result) string {
+	totalLine := TotalPrefix + res.FormatTotal()
+	maxTotalLen := DiscordMessageLimit - len(TooLargeMsg) - 1
+	if len(totalLine) > maxTotalLen {
+		keep := maxTotalLen - len(truncatedSuffix)
 		if keep < len(TotalPrefix) {
 			keep = len(TotalPrefix)
 		}
-		totalMsg = totalMsg[:keep] + truncatedSuffix
+		totalLine = totalLine[:keep] + truncatedSuffix
 	}
-	return rollMsg, totalMsg
+
+	rollLine := TooLargeMsg
+	if !res.DetailOmitted && len(RollPrefix)+len(res.Breakdown)+1+len(totalLine) <= DiscordMessageLimit {
+		rollLine = RollPrefix + res.Breakdown
+	}
+
+	return rollLine + "\n" + totalLine
 }
 
 func (b *Bot) executeRoll(parentCtx context.Context, expr string) (*dice.Result, error) {
@@ -191,7 +203,11 @@ func (b *Bot) executeRoll(parentCtx context.Context, expr string) (*dice.Result,
 }
 
 func (b *Bot) handleReady(_ *discordgo.Session, r *discordgo.Ready) {
-	log.Printf("We have logged in as %s#%s", r.User.Username, r.User.Discriminator)
+	b.log.Info("connected to Discord gateway",
+		zap.String("user", r.User.Username+"#"+r.User.Discriminator),
+		zap.String("user_id", r.User.ID),
+		zap.Int("guild_count", len(r.Guilds)),
+	)
 }
 
 func (b *Bot) handleMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
@@ -203,17 +219,36 @@ func (b *Bot) handleMessageCreate(s *discordgo.Session, m *discordgo.MessageCrea
 		return
 	}
 
+	start := time.Now()
 	res, err := b.executeRoll(b.rootCtx, expr)
+	durationMS := float64(time.Since(start).Nanoseconds()) / 1e6
 	if err != nil {
+		b.log.Warn("roll failed",
+			zap.String("command", b.cfg.Prefix+"roll"),
+			zap.String("guild_id", m.GuildID),
+			zap.String("channel_id", m.ChannelID),
+			zap.String("user_id", m.Author.ID),
+			zap.String("expression", expr),
+			zap.Float64("duration_ms", durationMS),
+			zap.Error(err),
+		)
 		b.sendAndExpire(s, m.ChannelID, fmt.Sprintf("Failed to roll: %v", err))
 		return
 	}
 
-	rollMsg, totalMsg := FormatMessages(res)
-	// TODO: Consider combining Roll and Total into a single Discord message later to halve
-	// API calls and reduce rate-limit pressure.
-	b.sendAndExpire(s, m.ChannelID, rollMsg)
-	b.sendAndExpire(s, m.ChannelID, totalMsg)
+	msg := FormatMessage(res)
+	b.log.Info("roll evaluated",
+		zap.String("command", b.cfg.Prefix+"roll"),
+		zap.String("guild_id", m.GuildID),
+		zap.String("channel_id", m.ChannelID),
+		zap.String("user_id", m.Author.ID),
+		zap.String("expression", expr),
+		zap.Int64("total_dice", res.TotalDice),
+		zap.Bool("detail_omitted", res.DetailOmitted),
+		zap.Int("response_len", len(msg)),
+		zap.Float64("duration_ms", durationMS),
+	)
+	b.sendAndExpire(s, m.ChannelID, msg)
 }
 
 func (b *Bot) handleInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
@@ -233,39 +268,59 @@ func (b *Bot) handleInteractionCreate(s *discordgo.Session, i *discordgo.Interac
 		}
 	}
 
+	var userID string
+	if i.Member != nil && i.Member.User != nil {
+		userID = i.Member.User.ID
+	} else if i.User != nil {
+		userID = i.User.ID
+	}
+
+	start := time.Now()
 	res, err := b.executeRoll(b.rootCtx, expr)
+	durationMS := float64(time.Since(start).Nanoseconds()) / 1e6
 	if err != nil {
-		b.respondSlash(s, i.Interaction, fmt.Sprintf("Failed to roll: %v", err), "")
+		b.log.Warn("roll failed",
+			zap.String("command", "/roll"),
+			zap.String("guild_id", i.GuildID),
+			zap.String("channel_id", i.ChannelID),
+			zap.String("user_id", userID),
+			zap.String("expression", expr),
+			zap.Float64("duration_ms", durationMS),
+			zap.Error(err),
+		)
+		b.respondSlash(s, i.Interaction, fmt.Sprintf("Failed to roll: %v", err))
 		return
 	}
 
-	rollMsg, totalMsg := FormatMessages(res)
-	// TODO: Consider combining Roll and Total into a single Discord message later to halve
-	// API calls and reduce rate-limit pressure.
-	b.respondSlash(s, i.Interaction, rollMsg, totalMsg)
+	msg := FormatMessage(res)
+	b.log.Info("roll evaluated",
+		zap.String("command", "/roll"),
+		zap.String("guild_id", i.GuildID),
+		zap.String("channel_id", i.ChannelID),
+		zap.String("user_id", userID),
+		zap.String("expression", expr),
+		zap.Int64("total_dice", res.TotalDice),
+		zap.Bool("detail_omitted", res.DetailOmitted),
+		zap.Int("response_len", len(msg)),
+		zap.Float64("duration_ms", durationMS),
+	)
+	b.respondSlash(s, i.Interaction, msg)
 }
 
-func (b *Bot) respondSlash(s *discordgo.Session, inter *discordgo.Interaction, firstMsg, secondMsg string) {
+func (b *Bot) respondSlash(s *discordgo.Session, inter *discordgo.Interaction, content string) {
 	err := s.InteractionRespond(inter, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{Content: firstMsg},
+		Data: &discordgo.InteractionResponseData{Content: content},
 	})
 	if err != nil {
-		log.Printf("error responding to /roll interaction: %v", err)
+		b.log.Error("failed to respond to /roll interaction",
+			zap.String("channel_id", inter.ChannelID),
+			zap.Error(err),
+		)
 		return
 	}
 	if b.cfg.RollTTL > 0 {
 		if msg, err := s.InteractionResponse(inter); err == nil && msg != nil {
-			b.scheduleDelete(s, msg.ChannelID, msg.ID)
-		}
-	}
-	if secondMsg != "" {
-		msg, err := s.FollowupMessageCreate(inter, true, &discordgo.WebhookParams{Content: secondMsg})
-		if err != nil {
-			log.Printf("error sending /roll followup message: %v", err)
-			return
-		}
-		if b.cfg.RollTTL > 0 && msg != nil {
 			b.scheduleDelete(s, msg.ChannelID, msg.ID)
 		}
 	}
@@ -274,7 +329,10 @@ func (b *Bot) respondSlash(s *discordgo.Session, inter *discordgo.Interaction, f
 func (b *Bot) sendAndExpire(s *discordgo.Session, channelID, content string) {
 	msg, err := s.ChannelMessageSend(channelID, content)
 	if err != nil {
-		log.Printf("error sending message to channel %s: %v", channelID, err)
+		b.log.Error("failed to send message",
+			zap.String("channel_id", channelID),
+			zap.Error(err),
+		)
 		return
 	}
 	if b.cfg.RollTTL > 0 && msg != nil {
@@ -291,7 +349,11 @@ func (b *Bot) scheduleDelete(s *discordgo.Session, channelID, messageID string) 
 		select {
 		case <-timer.C:
 			if err := s.ChannelMessageDelete(channelID, messageID); err != nil {
-				log.Printf("warning: failed to delete message %s: %v", messageID, err)
+				b.log.Warn("failed to delete expired message",
+					zap.String("channel_id", channelID),
+					zap.String("message_id", messageID),
+					zap.Error(err),
+				)
 			}
 		case <-b.rootCtx.Done():
 		}

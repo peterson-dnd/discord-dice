@@ -1,12 +1,19 @@
 # Secrets
 .discord_token
+.env
 
 # Go build & test artifacts
 /discord-dice
+/discord-dice.new
 *.exe
 *.test
 *.out
 coverage.html
+
+# Logs
+/logs/
+*.log
+*.log.gz
 
 # OS / editor noise
 .DS_Store
