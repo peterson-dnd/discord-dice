@@ -1,33 +1,27 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-ROOT_PATH=$(realpath $0)
-echo $ROOT_PATH
-cd $ROOT_PATH
-
-if [ "$?" ne "0" ]; then
-    echo -e "Failed to cd to root path. ${ROOT_PATH}"
+ROOT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_PATH" || {
+    echo "Failed to cd to root path: ${ROOT_PATH}" >&2
     exit 1
-fi
+}
 
-# Get latest git updates
-git checkout main
+# Pull latest updates
 git pull
 
-# Activate Venv
-source bin/activate
+# Build binary
+go build -o discord-dice ./cmd/discord-dice
 
-# Update Venv
-python -m pip install -r requirements.txt
-
-# Stop App
-OLD_PROCESS_ID="$(ps -ef | grep $(whoami) | grep -v 'grep' | grep 'python' | cut -d ' ' -f7-8)"
-
-if [ ! -z $OLD_PROCESS_ID ]; then
-    kill -15 $OLD_PROCESS_ID
-    sleep 10
+# Gracefully stop existing instance if running
+if pkill -TERM -x discord-dice 2>/dev/null; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if ! pgrep -x discord-dice >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
 fi
 
-# Run App
-python3 ./main.py 
-
-
+# Run bot
+exec ./discord-dice
